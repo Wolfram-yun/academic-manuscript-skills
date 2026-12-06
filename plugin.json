@@ -1,0 +1,10 @@
+{
+  "name": "academic-manuscript-skills",
+  "displayName": "Academic Manuscript Structure, Citation Audit & EndNote-Safe Editing",
+  "description": "Rigorous scientific manuscript revision suite: structural reverse-outline diagnosis (paper-structure), 4-tier full-text retrieval & sentence-level citation audit (para-ref-audit), claim-grounded paragraph polishing (para-language-polish), EndNote w:fldChar-preserving docx editing & sync ledger (para-docx-edit), Markdown-only NotebookLM sync (para-nlm-sync), and cross-agent workflow architect (workflow-architect).",
+  "suggestedPrompts": [
+    "Use paper-structure to generate a reverse-outline structural diagnosis for this manuscript",
+    "Use para-ref-audit to fetch full-text evidence and audit all citations in this paragraph",
+    "Use para-docx-edit to dry-run and apply this revision plan without breaking EndNote fields"
+  ]
+}

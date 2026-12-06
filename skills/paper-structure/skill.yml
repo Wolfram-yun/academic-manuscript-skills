@@ -1,0 +1,55 @@
+schema_version: 2
+name: paper-structure
+layer: C
+owner_domain: manuscript_structure
+maturity: local
+
+when_to_use: "Restructure a whole manuscript before language editing: build a reverse outline mechanically, diagnose section order and argument chain, decide the story only if the headline cannot carry the paper, rebuild, then re-verify the structure and take a structure-only review."
+when_NOT_to_use: "Language polishing (use en-polish); reporting-guideline compliance (use check-reporting); drafting a paper from scratch (use write-paper or paper-spine); reviewing someone else's paper (use peer-review)."
+
+inputs:
+  - "manuscript (Markdown / plain text) with heading-based sections"
+  - "paper_type / profile: research | narrative-review | systematic-review"
+  - "optional --bands: apply the 8k literature-review word budget (narrative-review only)"
+  - "target journal (decides section count and word budgets)"
+outputs:
+  - "structure-diagnosis.md"
+  - "story-decision.md (only when the headline is wrong)"
+  - "<stem>-restructured<ext>"
+  - "_structure/<stem>/outline-before.md | outline-after.md | structure-diff.md"
+  - "structure-review.md"
+deterministic_scripts:
+  - scripts/spine.py            # init / check / show
+side_effects:
+  - writes_project_artifacts
+downstream_consumers:
+  - en-polish
+  - self-review
+forbidden_actions:
+  - overwrite_original_file
+  - delete_limitations_section
+  - alter_numeric_values_or_citations
+
+purpose: "Make whole-paper restructuring reviewable: a mechanical reverse outline as the shared reference, three fixed artifacts, and a topic-sentence survival number instead of subjective claims about how much changed."
+safety_boundaries:
+  - "Original snapshotted to _structure/<stem>/original<ext>; never edited in place."
+  - "anti-defensive-writing-en may narrow comparisons, never delete the method's own limitations."
+  - "self-review runs after the rebuild, and only its structural comments enter the review artifact."
+known_limitations:
+  - "Section parsing is heading-based; a manuscript without markdown headings collapses into one section."
+  - "Word counting and topic-sentence heuristics are tuned for English; a Chinese draft yields a rough spine only."
+  - "Section-share bands are generic heuristics for research articles, suppressed below 800 words, and disabled for both review profiles."
+  - "Topic-sentence survival uses token Jaccard, so a heavy paraphrase scores as new even if the claim survived."
+  - "The narrative-review checks (survey-list runs, scope, stance) are keyword heuristics; a false negative is likely for unconventional phrasing."
+  - "Review theme sections are identified by exclusion (any section that is not abstract/intro/discussion/outlook/conclusion), because theme titles are named freely and no keyword list can cover them."
+  - "Theme overlap uses vocabulary containment at 0.35; two sections about different facets of one mechanism can trip it, so it is a prompt to compare evidence, not a defect."
+  - "Topic-sentence survival is informational for reviews; theme coverage is the guard."
+  - "Review word bands are ported from an 8,000-word three-theme template; with two or five theme sections the allocation must be rescaled by proportion, not read literally."
+  - "The 'citations without an inference verb' check depends on a verb list and on citation formatting it can parse; numeric, author-year and [@key] styles are covered, unusual styles may be missed."
+  - "Multiple theme sections share one canon, so pairing matches by title first and only falls back to canon one-to-one."
+  - "Stage 3 is conditional and model-judged; only stages 1 and 5 are deterministic."
+validation_commands:
+  - "python scripts/spine.py init <manuscript>"
+  - "python scripts/spine.py check <restructured> --strict"
+  - "python scripts/spine.py show --run <dir>"
+evidence_surface: bundled_script
