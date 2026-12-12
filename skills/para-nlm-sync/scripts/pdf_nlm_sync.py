@@ -257,13 +257,116 @@ def format_full_citation(entry: Dict[str, Any]) -> str:
     return " ".join(parts)
 
 
-def build_meta_header(entry: Dict[str, Any]) -> str:
+_REVIEW_JOURNAL_RE = re.compile(
+    r"\b(?:nat(?:ure)?\s+rev|annu(?:al)?\s+rev|trends\s+in|curr(?:ent)?\s+opin|"
+    r"semin(?:ars)?\s+in|crit(?:ical)?\s+rev|adv(?:ances)?\s+in|pharmacol\s+rev|"
+    r"physiol\s+rev|immunol\s+rev|cancer\s+treat\s+rev)\b",
+    re.I,
+)
+_REVIEW_TITLE_RE = re.compile(
+    r"\b(?:systematic\s+review|narrative\s+review|scoping\s+review|mini[- ]?review|"
+    r"literature\s+review|meta[- ]?analysis|review\s+article|state\s+of\s+the\s+art|"
+    r"perspective|commentary|editorial)\b|(?:^|[:—–-]\s*)a\s+review\b|\boverview\b|综述|研究进展",
+    re.I,
+)
+_REVIEW_BODY_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,3}\s*)?(?:REVIEW\s+ARTICLE|MINI[- ]?REVIEW|SYSTEMATIC\s+REVIEW|NARRATIVE\s+REVIEW|PERSPECTIVE)\b",
+    re.I,
+)
+_CID_ARTIFACT_RE = re.compile(r"\(cid:\d+\)")
+_COLLAPSED_RANGE_RE = re.compile(r"(?<![A-Za-z0-9.])\d+\.\d{2,}\.\d+(?![A-Za-z0-9.])")
+
+
+def classify_article_type(
+    entry: Dict[str, Any],
+    text_sample: str = "",
+    xml_article_type: str = "",
+) -> str:
+    """Classify a paper as 'Review' vs 'Primary' to prevent review-contamination in NotebookLM."""
+    xt = (xml_article_type or "").strip().lower()
+    if any(k in xt for k in ("review", "perspective", "commentary", "editorial")):
+        return "Review"
+    pub = " ".join(
+        str(entry.get(k) or "") for k in ("pub_type", "study_type", "article_type", "type")
+    ).strip()
+    if re.search(r"\b(?:review|meta[- ]?analysis|perspective|commentary|editorial)\b|综述", pub, re.I):
+        return "Review"
+    journal = str(entry.get("journal") or "")
+    if _REVIEW_JOURNAL_RE.search(journal):
+        return "Review"
+    title = str(entry.get("title") or entry.get("true_title") or entry.get("real_title") or "")
+    if _REVIEW_TITLE_RE.search(title):
+        return "Review"
+    if text_sample and _REVIEW_BODY_RE.search(text_sample[:2500]):
+        return "Review"
+    return "Primary"
+
+
+def audit_converted_markdown(
+    md_text: str,
+    pdf_src: Optional[Path] = None,
+) -> Tuple[bool, List[str], str]:
+    """Audit converted Markdown for broken PDF text layers, garble, or collapsed numeric ranges.
+
+    Returns (is_severe_bad, warnings, severe_reason).
+    """
+    body = md_text
+    if "\n---\n" in md_text[:2500]:
+        body = md_text.split("\n---\n", 1)[1]
+    stripped = re.sub(r"\s+", "", body)
+    total_ns = len(stripped)
+    warnings: List[str] = []
+
+    if total_ns < 600:
+        return True, ["正文可提取字符过少（<600 字符），疑似扫描版或提取失败"], f"提取正文仅 {total_ns} 字符（疑似扫描版/无文字层 PDF）"
+
+    fffd_cnt = body.count("\ufffd")
+    cid_cnt = len(_CID_ARTIFACT_RE.findall(body))
+    word_chars = len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", stripped))
+    word_ratio = word_chars / max(total_ns, 1)
+
+    if fffd_cnt >= 20 or (fffd_cnt / max(total_ns, 1)) > 0.015:
+        return True, [f"含大量乱码替换符 U+FFFD ({fffd_cnt} 处)"], f"PDF 底层编码损坏（U+FFFD 乱码 {fffd_cnt} 处）"
+    if cid_cnt >= 15:
+        return True, [f"含大量未解码字形 (cid:N) ({cid_cnt} 处)"], f"PDF 字体映射缺失（(cid:N) 乱码 {cid_cnt} 处）"
+    if word_ratio < 0.45:
+        return True, [f"有效文字占比过低 ({word_ratio:.1%})，疑似编码乱码"], f"PDF 有效文字占比仅 {word_ratio:.1%}（疑似乱码）"
+
+    if pdf_src is not None and pdf_src.exists():
+        try:
+            doc = pymupdf.open(str(pdf_src))
+            n_pages = len(doc)
+            doc.close()
+            if n_pages >= 3 and (total_ns / n_pages) < 180:
+                return (
+                    True,
+                    [f"多页 PDF 平均每页仅提取 {total_ns // n_pages} 字符（{n_pages} 页），疑似扫描件"],
+                    f"疑似扫描版 PDF（{n_pages} 页仅提取 {total_ns} 字符，建议 OCR 重排为 .docx 后补传）",
+                )
+        except Exception:
+            pass
+
+    if fffd_cnt > 0:
+        warnings.append(f"含少量替换符 U+FFFD ({fffd_cnt} 处)")
+    if cid_cnt > 0:
+        warnings.append(f"含少量 (cid:N) 字形 ({cid_cnt} 处)")
+
+    collapsed = _COLLAPSED_RANGE_RE.findall(body)
+    if collapsed:
+        sample = ", ".join(dict.fromkeys(collapsed[:4]))
+        warnings.append(f"疑似数值区间号被吞粘连（例: {sample}，请核对原文 ~ 或 –）")
+
+    return False, warnings, ""
+
+
+def build_meta_header(entry: Dict[str, Any], article_type: str = "") -> str:
     title = (entry.get("title") or entry.get("true_title") or entry.get("real_title") or entry.get("readable_stem") or "Untitled Reference").strip()
+    atype = article_type or classify_article_type(entry)
     lines = [
         f"# {title}",
         "",
         f"- **Ref**: {entry.get('ref') or '-'} | **First Author**: {entry.get('first_author') or '-'} | **Year**: {entry.get('year') or '-'}",
-        f"- **Journal**: {entry.get('journal') or '-'} | **Type**: {entry.get('pub_type') or entry.get('study_type') or '-'}",
+        f"- **Journal**: {entry.get('journal') or '-'} | **Evidence Class**: [Type: {atype}] | **Pub Type**: {entry.get('pub_type') or entry.get('study_type') or '-'}",
         f"- **PMID**: {entry.get('pmid') or '-'} | **PMCID**: {entry.get('pmcid') or '-'} | **DOI**: {entry.get('doi') or '-'}",
         f"- **Source Tier**: {entry.get('source_tier') or entry.get('source_level') or '-'}",
         "",
@@ -730,6 +833,7 @@ def main() -> int:
     parser.add_argument("--notebook-id", type=str, default=None, help="Alias for --md-notebook-id")
     parser.add_argument("--include-pdf", action="store_true", help="Opt-in: also compress (>5MB) and upload PDFs to a separate PDF notebook (default: MD only)")
     parser.add_argument("--include-abstract-placeholders", action="store_true", help="Opt-in: also upload abstract-only placeholder .md files (default: skip and list full citations for user)")
+    parser.add_argument("--allow-bad-text", action="store_true", help="Opt-in: allow uploading Markdown flagged with severe garble/scan-empty quality errors (default: block and list in missing_fulltext)")
     parser.add_argument("--max-pdf-mb", type=float, default=5.0, help="Compress PDFs larger than this MB threshold when --include-pdf is set (default: 5.0)")
     parser.add_argument("--force-md", action="store_true", help="Regenerate existing Markdown files")
     parser.add_argument("--force-compress", action="store_true", help="Recompress existing compressed PDFs (when --include-pdf is set)")
@@ -828,6 +932,8 @@ def main() -> int:
     prepared_md_items: List[Tuple[str, Any, str, str, Path, bool]] = []
     prepared_pdf_items: List[Tuple[str, Any, str, str, Path, bool]] = []
     missing_fulltext: List[Dict[str, Any]] = []
+    text_quality_warnings: List[Dict[str, Any]] = []
+    blocked_bad_text: List[Dict[str, Any]] = []
     bundle_entries: List[Dict[str, Any]] = []
 
     for item in manifest_items:
@@ -876,13 +982,24 @@ def main() -> int:
             continue
 
         # Check whether source is actually full text
+        article_type = classify_article_type(item)
         if pdf_src is not None:
             if args.force_md or not md_path.exists() or md_path.stat().st_size == 0 or "[仅摘要占位卡]" in md_path.read_text(encoding="utf-8", errors="replace"):
-                header = build_meta_header(item)
                 body_md, md_engine = pdf_to_markdown_text(pdf_src)
+                article_type = classify_article_type(item, text_sample=body_md)
+                header = build_meta_header(item, article_type=article_type)
                 md_path.write_text(header + body_md, encoding="utf-8")
+            else:
+                article_type = classify_article_type(item, text_sample=md_path.read_text(encoding="utf-8", errors="replace")[:3000])
         elif xml_src is not None:
-            header = build_meta_header(item)
+            xml_atype = ""
+            try:
+                _xr = ET.fromstring(xml_src.read_text(encoding="utf-8", errors="replace"))
+                xml_atype = _xr.attrib.get("article-type", "")
+            except Exception:
+                pass
+            article_type = classify_article_type(item, xml_article_type=xml_atype)
+            header = build_meta_header(item, article_type=article_type)
             md_text, md_engine, has_fulltext = xml_to_markdown_text(xml_src, header)
             if has_fulltext:
                 if args.force_md or not md_path.exists() or md_path.stat().st_size == 0 or "[仅摘要占位卡]" in md_path.read_text(encoding="utf-8", errors="replace"):
@@ -893,8 +1010,9 @@ def main() -> int:
                     banner = "> **[仅摘要占位卡]** 本文当前 XML 仅含摘要；补充全文后将自动增量追传。\n\n"
                     md_path.write_text(clean_markdown(banner + md_text), encoding="utf-8")
         elif md_src is not None and "ABSTRACT" not in src_tier_str.upper():
-            md_head = md_src.read_text(encoding="utf-8", errors="replace")[:2000]
+            md_head = md_src.read_text(encoding="utf-8", errors="replace")[:3000]
             if md_src.stat().st_size > 500 and "[仅摘要占位卡]" not in md_head:
+                article_type = classify_article_type(item, text_sample=md_head)
                 if args.force_md or not md_path.exists() or md_path.stat().st_size == 0:
                     if md_src.resolve() != md_path.resolve():
                         shutil.copy2(md_src, md_path)
@@ -905,7 +1023,7 @@ def main() -> int:
                 missing_reason = f"复用 MD 过短或仅占位（{src_tier_str or '需补全文'}）"
         elif blocks_src is not None and "ABSTRACT" not in src_tier_str.upper():
             if args.force_md or not md_path.exists() or md_path.stat().st_size == 0:
-                header = build_meta_header(item)
+                header = build_meta_header(item, article_type=article_type)
                 md_text = blocks_to_markdown_text(blocks_src, header)
                 md_engine = "xml_or_blocks"
                 md_path.write_text(md_text, encoding="utf-8")
@@ -917,12 +1035,13 @@ def main() -> int:
                 md_engine = "abstract_only"
                 missing_reason = f"仅取得摘要（{src_tier_str or '无开放全文'}）"
                 if args.include_abstract_placeholders:
-                    header = build_meta_header(item)
+                    header = build_meta_header(item, article_type=article_type)
                     banner = "> **[仅摘要占位卡]** 本文当前仅取得摘要；补充全文后将自动增量追传。\n\n"
                     md_path.write_text(clean_markdown(header + banner + txt_content), encoding="utf-8")
             else:
+                article_type = classify_article_type(item, text_sample=txt_content)
                 if args.force_md or not md_path.exists() or md_path.stat().st_size == 0:
-                    header = build_meta_header(item)
+                    header = build_meta_header(item, article_type=article_type)
                     md_path.write_text(clean_markdown(header + txt_content), encoding="utf-8")
                     md_engine = "raw_text"
         else:
@@ -930,9 +1049,36 @@ def main() -> int:
             md_engine = "abstract_only" if abs_text else "no_fulltext"
             missing_reason = f"仅取得摘要/无本地全文（{src_tier_str or '需用户补充 PDF'}）"
             if args.include_abstract_placeholders and abs_text:
-                header = build_meta_header(item)
+                header = build_meta_header(item, article_type=article_type)
                 banner = "> **[仅摘要占位卡]** 本文当前仅取得摘要；补充全文后将自动增量追传。\n\n"
                 md_path.write_text(clean_markdown(header + banner + abs_text), encoding="utf-8")
+
+        # Audit converted Markdown text quality (block severe garble / scan-empty PDFs by default)
+        quality_warns: List[str] = []
+        if has_fulltext and md_path.exists():
+            is_bad, quality_warns, bad_reason = audit_converted_markdown(
+                md_path.read_text(encoding="utf-8", errors="replace"),
+                pdf_src=pdf_src,
+            )
+            if quality_warns:
+                text_quality_warnings.append({
+                    "ref": item.get("ref"),
+                    "paper_key": paper_key,
+                    "article_type": article_type,
+                    "md_path": str(md_path),
+                    "severe": is_bad,
+                    "warnings": quality_warns,
+                })
+            if is_bad and not args.allow_bad_text:
+                has_fulltext = False
+                md_engine = f"{md_engine}_blocked_bad_text"
+                missing_reason = f"文本质检拦截: {bad_reason}"
+                blocked_bad_text.append({
+                    "ref": item.get("ref"),
+                    "paper_key": paper_key,
+                    "md_path": str(md_path),
+                    "reason": bad_reason,
+                })
 
         if not has_fulltext:
             missing_fulltext.append({
@@ -981,9 +1127,11 @@ def main() -> int:
         bundle_entries.append({
             "ref": item.get("ref"),
             "paper_key": paper_key,
+            "article_type": article_type,
             "has_fulltext": has_fulltext,
             "md_path": str(md_path),
             "md_engine": md_engine,
+            "text_quality_warnings": quality_warns,
             "pdf_upload_path": str(upload_pdf_path) if upload_pdf_path else "",
             "compression": comp_info,
         })
@@ -1082,6 +1230,8 @@ def main() -> int:
         "to_upload": to_upload,
         "skipped_already_uploaded": skipped,
         "missing_fulltext": missing_fulltext,
+        "blocked_bad_text": blocked_bad_text,
+        "text_quality_warnings": text_quality_warnings,
     }
     plan_path = lib_dir / "nlm_upload_plan.json"
     plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1107,6 +1257,19 @@ def main() -> int:
         print(f"MD_NOTEBOOK: id={eff_md_id} | title={plan['md_notebook_title']}")
         print(f"PAPERS={len(bundle_entries)} | REPORTS={len(args.report)} | MISSING_FULLTEXT={len(missing_fulltext)} | TO_UPLOAD(md={md_queued},pdf={pdf_queued}) | SKIPPED_DUP={len(skipped)}")
 
+    if blocked_bad_text:
+        print(f"[NLM_TEXT_BLOCKED] 拦截严重乱码/扫描空壳文件 ({len(blocked_bad_text)} 篇，已自动跳过上传并归入缺全文清单):")
+        for bt in blocked_bad_text:
+            print(f"  ! [{bt['ref']}] {bt['reason']}")
+    soft_warns = [w for w in text_quality_warnings if not w.get("severe")]
+    if soft_warns:
+        print(f"[NLM_TEXT_WARN] 文本转换轻度预警 ({len(soft_warns)} 篇):")
+        for sw in soft_warns[:10]:
+            print(f"  - [{sw['ref']}] ({sw['article_type']}) {'; '.join(sw['warnings'])}")
+    review_cnt = sum(1 for e in bundle_entries if e.get("has_fulltext") and e.get("article_type") == "Review")
+    primary_cnt = sum(1 for e in bundle_entries if e.get("has_fulltext") and e.get("article_type") == "Primary")
+    if review_cnt or primary_cnt:
+        print(f"EVIDENCE_CLASS: Primary={primary_cnt} | Review={review_cnt} (NotebookLM 对比提炼一手数据时请取消勾选 [Type: Review] 来源防串味)")
     if missing_fulltext:
         print(f"MISSING_FULLTEXT_CITATIONS ({len(missing_fulltext)}) - 请补充原文 PDF 后再次导入:")
         for mf in missing_fulltext:

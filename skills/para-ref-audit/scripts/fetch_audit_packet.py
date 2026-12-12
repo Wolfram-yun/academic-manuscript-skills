@@ -199,7 +199,11 @@ def build_auto_queries(pin: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         re.I,
     )
     for ref_num in refs_dict.keys():
-        claims = ref_claims.get(str(ref_num)) or [plain]
+        claims = [c for c in (ref_claims.get(str(ref_num)) or []) if c.strip()]
+        if not claims:
+            ref_meta = refs_dict.get(str(ref_num)) or {}
+            t_guess = str(ref_meta.get("title_guess") or ref_meta.get("title") or "").strip()
+            claims = [t_guess] if t_guess else [plain]
         joined = " ".join(claims)
         doses = dose_pat.findall(joined)
         raw_words = re.findall(r"\b[A-Za-z][A-Za-z0-9\-/+⁺]{1,}\b", joined)
@@ -265,6 +269,13 @@ def main() -> int:
     ap.add_argument("--max-kb", type=float, default=14.0, help="Hard max KB per paper in delta packet")
     ap.add_argument("--from-cache", action="store_true", help="Skip extract & network fetch; re-slice existing packet_manifest.json")
     args = ap.parse_args()
+    if args.refs:
+        args.refs = [
+            tok
+            for r in args.refs
+            for tok in re.split(r"[,;\s]+", str(r).strip())
+            if tok
+        ]
 
     args.out.mkdir(parents=True, exist_ok=True)
     pin_path = args.out / "paragraph_input.json"

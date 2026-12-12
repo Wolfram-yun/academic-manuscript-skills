@@ -453,7 +453,12 @@ def main() -> int:
 
     items = load_manifest(args.manifest)
     if args.refs:
-        wanted = {str(r) for r in args.refs}
+        wanted = {
+            tok
+            for r in args.refs
+            for tok in re.split(r"[,;\s]+", str(r).strip())
+            if tok
+        }
         items = [it for it in items if str(it.get("ref")) in wanted]
 
     qmap: Dict[str, List[str]] = {}

@@ -58,7 +58,16 @@ python <skill_dir>/scripts/pdf_nlm_sync.py --manifest <manifest.json> --report <
 * 有全文 TXT：附加元信息头转为 `.md` 上传；
 * 无全文（仅摘要/付费墙/禁运）：跳过上传并在终端及回复中打印**完整题注**，待用户补交原文 PDF 后经模式 1 一键转 MD 补传。
 
-## 三、 极简上下文原则与无 CLI 兜底
+## 三、 文本质检拦截与一手/综述隔离规范
+
+* **自动坏文本质检与拦截（防假上传污染笔记本）**：`pdf_nlm_sync.py` 每次将 PDF/XML/TXT 转为 `.md` 后自动执行质量审计：
+  * **严重坏件自动拦截（`[NLM_TEXT_BLOCKED]`）**：扫描版空壳（有效字符 `<600` 或多页 PDF 页均 `<180` 字符）、严重 `U+FFFD` 乱码或 `(cid:N)` 字体映射损坏时，**默认拒绝上传**并自动归入 `MISSING_FULLTEXT_CITATIONS`（提示用户换清晰版 PDF 或 OCR 重排 `.docx` 后补传；仅确需强传时加 `--allow-bad-text`）。
+  * **轻度异常预警（`[NLM_TEXT_WARN]`）**：检出少量乱码或疑似区间号被吞粘连（如 `2.5–3.5` 粘成 `2.53.5`）时在终端标出，方便人工核对。
+* **一手原研 vs 二手综述自动标注（`[Type: Primary]` vs `[Type: Review]`）**：
+  * 转出的 Markdown 头部自动写入 `**Evidence Class**: [Type: Primary]` 或 `[Type: Review]`（基于 JATS XML `article-type`、期刊名、标题与正文首屏识别），终端同步汇报 `EVIDENCE_CLASS: Primary=X | Review=Y`。
+  * **NotebookLM 提问与做表铁律**：整理跨篇实验对比表、核对具体数值或检查二次转引时，**务必在来源勾选或 `-s` 参数里排除 `[Type: Review]` 来源，只锁一手原研**，且落盘正文前必须复核区间号（`~`/`–`）与跨行单位一致性。
+
+## 四、 极简上下文原则与无 CLI 兜底
 
 * **释放主窗上下文**：只发 1 条 `--upload` 命令并查看 `<= 30` 行终端汇总（含缺全文完整题注），禁止在主对话中逐个文件调 `notebooklm-mcp` `source_add`。
 * **无 CLI 兜底**：仅当环境缺少 `nlm.exe`（退出码 `2`）时，去掉 `--upload` 生成 `nlm_upload_plan.json`，再交由 `define_subagent(EnableMCPTools=True, Model="flash")` 子代理调用 `notebooklm-mcp` 完成上传并运行 `--mark-uploaded <plan.json> --md-notebook-id <uuid>` 记账。
